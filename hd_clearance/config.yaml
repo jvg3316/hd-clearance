@@ -1,5 +1,5 @@
 name: HD Clearance
-version: "0.1.0"
+version: "0.2.0"
 slug: hd_clearance
 description: Buscador de rebajas de Home Depot por tienda (usa SerpApi)
 url: https://github.com/jvg3316/hd-clearance
@@ -17,8 +17,18 @@ options:
   zip: "33032"
   stores: "429:Homestead,6355:Florida City,207:Cutler Ridge,6976:Miami 152 St"
   cache_hours: 12
+  sweep_keywords: "tools,drill,saw,impact driver,faucet,lighting,ceiling fan,paint,storage,shelving,appliances,outdoor,grill,patio,smart home,plumbing,electrical,flooring,bath,kitchen,vacuum,generator,pressure washer,lawn mower,christmas"
+  sweep_store: "429"
+  sweep_hour: 5
+  sweep_pages: 1
+  sweep_use_clearance_filter: true
 schema:
   serpapi_key: password
   zip: str
   stores: str
   cache_hours: int(1,168)
+  sweep_keywords: str
+  sweep_store: str
+  sweep_hour: int(-1,23)
+  sweep_pages: int(1,5)
+  sweep_use_clearance_filter: bool
