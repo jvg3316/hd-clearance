@@ -1,7 +1,7 @@
 name: HD Clearance
-version: "0.2.0"
+version: "0.3.0"
 slug: hd_clearance
-description: Buscador de rebajas de Home Depot por tienda (usa SerpApi)
+description: Buscador de rebajas por tienda - Home Depot, Lowe's y Walmart (usa SerpApi)
 url: https://github.com/jvg3316/hd-clearance
 arch:
   - amd64
@@ -16,19 +16,29 @@ options:
   serpapi_key: ""
   zip: "33032"
   stores: "429:Homestead,6355:Florida City,207:Cutler Ridge,6976:Miami 152 St"
+  lowes_stores: "2707:Homestead"
+  walmart_stores: "5671:Homestead,2727:Florida City"
   cache_hours: 12
   sweep_keywords: "tools,drill,saw,impact driver,faucet,lighting,ceiling fan,paint,storage,shelving,appliances,outdoor,grill,patio,smart home,plumbing,electrical,flooring,bath,kitchen,vacuum,generator,pressure washer,lawn mower,christmas"
   sweep_store: "429"
-  sweep_hour: 5
+  sweep_hour: -1
+  sweep_retailers: "hd"
   sweep_pages: 1
   sweep_use_clearance_filter: true
+  lowes_only_on_sale: true
+  walmart_only_walmart_seller: true
 schema:
   serpapi_key: password
   zip: str
   stores: str
+  lowes_stores: str
+  walmart_stores: str
   cache_hours: int(1,168)
   sweep_keywords: str
   sweep_store: str
   sweep_hour: int(-1,23)
+  sweep_retailers: str
   sweep_pages: int(1,5)
   sweep_use_clearance_filter: bool
+  lowes_only_on_sale: bool
+  walmart_only_walmart_seller: bool
