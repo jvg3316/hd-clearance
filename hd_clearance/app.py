@@ -1,10 +1,10 @@
-"""HD Clearance - buscador de rebajas de Home Depot por tienda (via SerpApi).
+"""HD Clearance - buscador de rebajas por tienda: Home Depot, Lowe's y Walmart (via SerpApi).
 
 Corre como app de Home Assistant (ingress). Solo usa la libreria estandar de Python.
 
 Vistas:
   ?view=search  -> busqueda manual por palabras
-  ?view=deals   -> "Mejores ofertas": resultado del barrido automatico
+  ?view=deals   -> "Mejores ofertas": resultado de los barridos por tienda
 """
 import hashlib
 import html
@@ -26,7 +26,13 @@ SERPAPI_URL = "https://serpapi.com/search.json"
 ACCOUNT_URL = "https://serpapi.com/account.json"
 MAX_PAGES = 10
 PAGE_SIZE = 24  # maximo que permite Home Depot via SerpApi
-SPECIAL_RE = re.compile(r"clearance|special buy|special values|on sale|liquidaci", re.I)
+SPECIAL_RE = re.compile(r"clearance|special buy|special values|on sale|liquidaci|rollback|reduced price", re.I)
+
+RETAILERS = [("hd", "Home Depot"), ("lowes", "Lowe's"), ("wm", "Walmart")]
+RNAME = dict(RETAILERS)
+STORE_OPT = {"hd": "stores", "lowes": "lowes_stores", "wm": "walmart_stores"}
+RALIAS = {"hd": "hd", "homedepot": "hd", "home depot": "hd", "lowes": "lowes", "lowe's": "lowes",
+          "wm": "wm", "walmart": "wm"}
 
 DEFAULT_KEYWORDS = (
     "tools,drill,saw,impact driver,faucet,lighting,ceiling fan,paint,storage,shelving,"
@@ -36,8 +42,9 @@ DEFAULT_KEYWORDS = (
 
 _cache_lock = threading.Lock()
 _sweep_lock = threading.Lock()
+_sweep_file_lock = threading.Lock()
 _account_cache = {"t": 0, "data": None}
-_sweep_status = {"running": False, "progress": "", "started": 0}
+_sweep_status = {"running": False, "progress": "", "started": 0, "rid": ""}
 
 
 # ---------------------------------------------------------------- opciones
@@ -50,12 +57,17 @@ def load_options():
     opts.setdefault("serpapi_key", "")
     opts.setdefault("zip", "33032")
     opts.setdefault("stores", "429:Homestead")
+    opts.setdefault("lowes_stores", "2707:Homestead")
+    opts.setdefault("walmart_stores", "5671:Homestead,2727:Florida City")
     opts.setdefault("cache_hours", 12)
     opts.setdefault("sweep_keywords", DEFAULT_KEYWORDS)
     opts.setdefault("sweep_store", "")
-    opts.setdefault("sweep_hour", 5)
+    opts.setdefault("sweep_hour", -1)
     opts.setdefault("sweep_pages", 1)
+    opts.setdefault("sweep_retailers", "hd")
     opts.setdefault("sweep_use_clearance_filter", True)
+    opts.setdefault("lowes_only_on_sale", True)
+    opts.setdefault("walmart_only_walmart_seller", True)
     return opts
 
 
@@ -81,18 +93,51 @@ def parse_keywords(text):
     return out
 
 
-def sweep_targets(opts):
-    """Tiendas del barrido: sweep_store puede ser '429', '429,6355' o 'all'. Vacio = primera tienda."""
-    stores = parse_stores(opts.get("stores"))
-    sel = (opts.get("sweep_store") or "").strip().lower()
+def store_list(opts, rid=None):
+    out = []
+    for r, _ in RETAILERS:
+        if rid and r != rid:
+            continue
+        for sid, name in parse_stores(opts.get(STORE_OPT[r])):
+            out.append({"key": f"{r}:{sid}", "rid": r, "sid": sid, "name": name})
+    return out
+
+
+def resolve_targets(opts, sel):
+    sel = (sel or "").strip()
+    if sel.isdigit():
+        sel = "hd:" + sel
+    if sel == "all":
+        return store_list(opts)
+    if sel.startswith("r:"):
+        return store_list(opts, sel[2:])
+    return [s for s in store_list(opts) if s["key"] == sel]
+
+
+def sweep_targets(opts, rid="hd"):
+    """Tiendas del barrido. Home Depot usa sweep_store ('429', '429,6355', 'all' o vacio = primera).
+    Lowe's y Walmart usan la primera tienda de su lista."""
+    stores = store_list(opts, rid)
     if not stores:
         return []
+    if rid != "hd":
+        return stores[:1]
+    sel = str(opts.get("sweep_store") or "").strip().lower()
     if not sel:
         return stores[:1]
     if sel == "all":
         return stores
     wanted = {s.strip() for s in sel.split(",")}
-    return [s for s in stores if s[0] in wanted] or stores[:1]
+    return [s for s in stores if s["sid"] in wanted] or stores[:1]
+
+
+def sweep_retailers(opts):
+    out = []
+    for k in parse_keywords(opts.get("sweep_retailers")):
+        r = RALIAS.get(k.lower())
+        if r and r not in out:
+            out.append(r)
+    return out
 
 
 # ---------------------------------------------------------------- archivos json
@@ -133,9 +178,13 @@ def cache_put(key, data):
 
 # ---------------------------------------------------------------- SerpApi
 def http_json(url, timeout=60):
-    req = urllib.request.Request(url, headers={"User-Agent": "hd-clearance-ha-app/0.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "hd-clearance-ha-app/0.3"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _has_results(data):
+    return any(data.get(k) for k in ("products", "organic_results"))
 
 
 def serp_search(api_key, params, max_age):
@@ -158,8 +207,8 @@ def serp_search(api_key, params, max_age):
         raise RuntimeError(f"SerpApi respondio error: {msg}") from None
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise RuntimeError(f"No se pudo conectar con SerpApi: {e}") from None
-    if data.get("error") and not data.get("products"):
-        if "hasn't returned any results" in data["error"]:
+    if data.get("error") and not _has_results(data):
+        if "returned any results" in data["error"]:
             cache_put(key, data)
             return data, False
         raise RuntimeError(f"SerpApi: {data['error']}")
@@ -181,7 +230,7 @@ def searches_left(api_key):
 
 
 def find_special_token(data):
-    """Busca en los filtros de la respuesta un filtro tipo Clearance / Special Buy.
+    """Busca en los filtros de Home Depot un filtro tipo Clearance / Special Buy.
 
     Devuelve (nombre, token) o (None, None). Prefiere 'clearance'.
     """
@@ -221,12 +270,52 @@ def find_special_token(data):
     return found[0]
 
 
+def build_params(rid, kw, sid, opts, page, sweep=False):
+    if rid == "hd":
+        return {
+            "engine": "home_depot",
+            "country": "us",
+            "q": kw,
+            "store_id": sid,
+            "delivery_zip": opts.get("zip", ""),
+            "ps": PAGE_SIZE,
+            "nao": page * PAGE_SIZE,
+        }
+    if rid == "lowes":
+        params = {"engine": "lowes", "search_term": kw, "store_id": sid, "page": page + 1}
+        if sweep and opts.get("lowes_only_on_sale", True):
+            params["only_on_sale"] = "true"
+        return params
+    return {"engine": "walmart", "query": kw, "store_id": sid, "page": page + 1}
+
+
+def extract_products(rid, data):
+    if rid == "hd":
+        return data.get("products") or []
+    if rid == "lowes":
+        return data.get("products") or data.get("organic_results") or []
+    return data.get("organic_results") or []
+
+
+def has_more(rid, data, products):
+    if not products:
+        return False
+    if rid == "hd":
+        return len(products) >= PAGE_SIZE
+    return bool((data.get("serpapi_pagination") or {}).get("next"))
+
+
 # ---------------------------------------------------------------- productos
 def num(v):
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         return float(v)
+    if isinstance(v, dict):
+        for k in ("value", "price", "amount", "extracted_value"):
+            if k in v:
+                return num(v[k])
+        return None
     m = re.search(r"-?\d[\d,]*\.?\d*", str(v))
     if not m:
         return None
@@ -246,9 +335,9 @@ def first_thumb(p):
     return th if isinstance(th, str) else None
 
 
-def badge_names(p):
+def badge_names(p, key="badges"):
     out = []
-    for b in p.get("badges") or []:
+    for b in p.get(key) or []:
         if isinstance(b, str):
             out.append(b)
         elif isinstance(b, dict):
@@ -270,37 +359,119 @@ def stock_info(p):
     return (int(qty) if qty is not None else None), store
 
 
-def normalize(p, store_id, store_name, keyword=""):
-    price = num(p.get("price"))
-    was = num(p.get("price_was") or p.get("old_price") or p.get("original_price"))
-    saving = num(p.get("price_saving"))
-    pct = num(p.get("percentage_off"))
+def normalize(rid, p, st, keyword, opts, data=None):
+    """Convierte un producto de cualquier tienda al mismo formato. Devuelve None si se descarta."""
+    upc = ""
+    if rid == "hd":
+        price = num(p.get("price"))
+        was = num(p.get("price_was") or p.get("old_price") or p.get("original_price"))
+        saving = num(p.get("price_saving"))
+        pct = num(p.get("percentage_off"))
+        qty, pickup_store = stock_info(p)
+        thumb = first_thumb(p)
+        link = p.get("link") or ""
+        pid = p.get("product_id")
+        brand, model = p.get("brand") or "", p.get("model_number") or ""
+        badges = badge_names(p)
+    elif rid == "lowes":
+        price = num(p.get("price"))
+        was = num(p.get("price_was"))
+        saving = num(p.get("price_saving"))
+        pct = num(p.get("percentage_off"))
+        ms = p.get("max_savings") or {}
+        if pct is None and isinstance(ms, dict):
+            pct = num(ms.get("percentage_off"))
+        ful = p.get("fulfillment") or {}
+        pk = ful.get("pickup") if isinstance(ful, dict) else None
+        pk = pk if isinstance(pk, dict) else {}
+        q = num(pk.get("quantity"))
+        if q is None and pk.get("available") is False:
+            q = 0
+        qty = int(q) if q is not None else None
+        info = (data or {}).get("search_information") or {}
+        store = info.get("store") if isinstance(info, dict) else None
+        pickup_store = (store or {}).get("name", "") if isinstance(store, dict) else ""
+        thumb = p.get("image") if isinstance(p.get("image"), str) else first_thumb(p)
+        link = p.get("link") or ""
+        pid = p.get("item_number") or p.get("product_id")
+        brand, model = p.get("brand") or "", p.get("model_number") or ""
+        badges = badge_names(p) + badge_names(p, "promotions")
+    else:  # walmart
+        seller = str(p.get("seller_name") or "")
+        if opts.get("walmart_only_walmart_seller", True) and seller and "walmart" not in seller.lower():
+            return None  # vendedor externo: no esta en la tienda fisica
+        po = p.get("primary_offer") or {}
+        price = num(po.get("offer_price"))
+        if price is None:
+            price = num(po.get("min_price"))
+        was = num(po.get("was_price"))
+        saving, pct = None, None
+        qty = 0 if p.get("out_of_stock") else None
+        pickup_store = ""
+        thumb = p.get("thumbnail") if isinstance(p.get("thumbnail"), str) else None
+        link = p.get("product_page_url") or ""
+        pid = p.get("us_item_id") or p.get("product_id")
+        brand, model = "", ""
+        badges = [str(p["special_offer_text"])] if p.get("special_offer_text") else []
+        upc = str(p.get("upc") or "")
+
     if pct is None and price and was and was > price:
         pct = round((was - price) / was * 100, 1)
-    if saving is None and price is not None and was:
+    if saving is None and price is not None and was and was > price:
         saving = round(was - price, 2)
-    qty, pickup_store = stock_info(p)
     cents = int(round(price * 100)) % 100 if price is not None else None
-    badges = badge_names(p)
     return {
-        "id": str(p.get("product_id") or ""),
+        "retailer": rid,
+        "id": str(pid or ""),
         "title": p.get("title") or "",
-        "brand": p.get("brand") or "",
-        "model": p.get("model_number") or "",
-        "link": p.get("link") or "",
-        "thumb": first_thumb(p),
+        "brand": brand,
+        "model": model,
+        "upc": upc,
+        "link": link,
+        "thumb": thumb,
         "price": price,
         "was": was,
         "saving": saving,
         "pct": pct or 0,
         "cents": cents,
         "qty": qty,
-        "store_id": store_id,
-        "store_name": pickup_store or store_name,
+        "store_id": st["sid"],
+        "store_key": st["key"],
+        "store_name": pickup_store or st["name"],
         "badges": badges,
         "special": any(SPECIAL_RE.search(b) for b in badges),
         "keyword": keyword,
     }
+
+
+def fetch(api_key, opts, st, kw, pages, max_age, extra=None, sweep=False):
+    """Busca una palabra en una tienda. Devuelve (items, usadas, desde_cache, primera_respuesta)."""
+    items, used, cached, first = [], 0, 0, None
+    for page in range(pages):
+        params = build_params(st["rid"], kw, st["sid"], opts, page, sweep)
+        if extra:
+            params.update(extra)
+        data, from_cache = serp_search(api_key, params, max_age)
+        cached += from_cache
+        used += not from_cache
+        if first is None:
+            first = data
+        products = extract_products(st["rid"], data)
+        for p in products:
+            it = normalize(st["rid"], p, st, kw, opts, data)
+            if it:
+                items.append(it)
+        if not has_more(st["rid"], data, products):
+            break
+    return items, used, cached, first
+
+
+def add_unique(dest, seen, items):
+    for it in items:
+        k = (it["retailer"], it["id"] or it["title"], it["store_id"])
+        if k not in seen:
+            seen.add(k)
+            dest.append(it)
 
 
 def matches(item, f):
@@ -316,8 +487,18 @@ def matches(item, f):
         return False
     if f["special"] and not item.get("special"):
         return False
-    if f["store"] and f["store"] != "all" and item.get("store_id") != f["store"]:
-        return False
+    s = f["store"]
+    if s and s != "all":
+        rid = item.get("retailer", "hd")
+        if s.startswith("r:"):
+            if rid != s[2:]:
+                return False
+        else:
+            if s.isdigit():
+                s = "hd:" + s
+            key = item.get("store_key") or f"{rid}:{item.get('store_id')}"
+            if key != s:
+                return False
     return True
 
 
@@ -342,11 +523,9 @@ def run_search(opts, form):
     api_key = opts.get("serpapi_key", "").strip()
     if not api_key:
         raise RuntimeError("Falta la API key de SerpApi. Ponla en la pestaña Configuration de la app.")
-    stores = parse_stores(opts.get("stores"))
-    sel = form.get("store", stores[0][0] if stores else "")
-    targets = stores if sel == "all" else [s for s in stores if s[0] == sel]
+    targets = resolve_targets(opts, form.get("store", ""))
     if not targets:
-        raise RuntimeError("Tienda no valida. Revisa la opcion 'stores' en Configuration.")
+        raise RuntimeError("Tienda no valida. Revisa las tiendas en Configuration.")
     keywords = parse_keywords(form.get("q", ""))[:5]
     if not keywords:
         raise RuntimeError("Escribe al menos una palabra para buscar (ej: drill, faucet, light).")
@@ -355,145 +534,115 @@ def run_search(opts, form):
 
     items, seen, used, cached, errors = [], set(), 0, 0, []
     for kw in keywords:
-        for sid, sname in targets:
-            for page in range(pages):
-                params = {
-                    "engine": "home_depot",
-                    "country": "us",
-                    "q": kw,
-                    "store_id": sid,
-                    "delivery_zip": opts.get("zip", ""),
-                    "ps": PAGE_SIZE,
-                    "nao": page * PAGE_SIZE,
-                }
-                try:
-                    data, from_cache = serp_search(api_key, params, max_age)
-                except RuntimeError as e:
-                    errors.append(f"{kw} @ {sname}: {e}")
-                    break
-                cached += from_cache
-                used += not from_cache
-                products = data.get("products") or []
-                for p in products:
-                    item = normalize(p, sid, sname, kw)
-                    k = (item["id"] or item["title"], sid)
-                    if k not in seen:
-                        seen.add(k)
-                        items.append(item)
-                if len(products) < PAGE_SIZE:
-                    break
+        for st in targets:
+            try:
+                its, u, c, _ = fetch(api_key, opts, st, kw, pages, max_age)
+            except RuntimeError as e:
+                errors.append(f"{kw} @ {RNAME[st['rid']]} {st['name']}: {e}")
+                continue
+            used += u
+            cached += c
+            add_unique(items, seen, its)
     return items, used, cached, errors
 
 
-# ---------------------------------------------------------------- barrido automatico
+# ---------------------------------------------------------------- barridos
 def load_sweep():
-    return _read_json(SWEEP_FILE, {})
+    d = _read_json(SWEEP_FILE, {})
+    if "items" in d and "r" not in d:  # formato v0.2 (solo Home Depot)
+        for it in d.get("items", []):
+            it.setdefault("retailer", "hd")
+            it.setdefault("store_key", f"hd:{it.get('store_id', '')}")
+        d = {"r": {"hd": d}}
+    d.setdefault("r", {})
+    return d
 
 
-def run_sweep(opts, reason="manual"):
-    """Recorre todas las categorias del barrido y guarda los productos en sweep.json."""
+def save_sweep(rid, result):
+    with _sweep_file_lock:
+        d = load_sweep()
+        d["r"][rid] = result
+        _write_json(SWEEP_FILE, d)
+
+
+def run_sweep(opts, reason="manual", rid="hd"):
+    """Recorre las categorias del barrido en una cadena y guarda los productos."""
     if not _sweep_lock.acquire(blocking=False):
         return False
     try:
         api_key = opts.get("serpapi_key", "").strip()
-        targets = sweep_targets(opts)
+        targets = sweep_targets(opts, rid)
         keywords = parse_keywords(opts.get("sweep_keywords"))
         pages = max(1, min(5, int(num(opts.get("sweep_pages")) or 1)))
-        use_filter = bool(opts.get("sweep_use_clearance_filter", True))
-        # el barrido reutiliza resultados de menos de 20 h para no gastar doble
-        max_age = 20 * 3600
-        _sweep_status.update(running=True, started=time.time(), progress="iniciando")
-        print(f"[hd-clearance] barrido ({reason}): {len(keywords)} categorias x {len(targets)} tiendas x {pages} pag")
+        use_filter = rid == "hd" and bool(opts.get("sweep_use_clearance_filter", True))
+        max_age = 20 * 3600  # reutiliza resultados de menos de 20 h
+        _sweep_status.update(running=True, started=time.time(), progress="iniciando", rid=rid)
+        print(f"[hd-clearance] barrido {RNAME[rid]} ({reason}): {len(keywords)} categorias x {len(targets)} tiendas")
 
         items, seen, used, cached, errors = [], set(), 0, 0, []
-        token_name, token = None, None
-        token_failed = False
+        token_name, token, token_failed = None, None, False
         total = len(keywords) * len(targets)
         n = 0
+        stop = False
         if not api_key:
             errors.append("Falta la API key de SerpApi en Configuration.")
-            keywords = []
+            stop = True
+        if not targets:
+            errors.append(f"No hay tiendas de {RNAME[rid]} en Configuration.")
+            stop = True
         for kw in keywords:
-            for sid, sname in targets:
-                n += 1
-                _sweep_status["progress"] = f"{n}/{total}: {kw} @ {sname}"
-                for page in range(pages):
-                    params = {
-                        "engine": "home_depot",
-                        "country": "us",
-                        "q": kw,
-                        "store_id": sid,
-                        "delivery_zip": opts.get("zip", ""),
-                        "ps": PAGE_SIZE,
-                        "nao": page * PAGE_SIZE,
-                    }
-                    if token and use_filter:
-                        params["hd_filter_tokens"] = token
-                    try:
-                        data, from_cache = serp_search(api_key, params, max_age)
-                    except RuntimeError as e:
-                        errors.append(f"{kw} @ {sname}: {e}")
-                        if "Invalid API key" in str(e) or "run out" in str(e).lower():
-                            keywords = []  # no tiene sentido seguir
-                        break
-                    cached += from_cache
-                    used += not from_cache
-                    products = data.get("products") or []
-                    # si el filtro de clearance deja la pagina vacia, se repite sin filtro (1 vez)
-                    if "hd_filter_tokens" in params and not products and page == 0 and not token_failed:
-                        token_failed = True
-                        print(f"[hd-clearance] filtro '{token_name}' sin resultados en '{kw}'; se desactiva")
-                        token = None
-                        params.pop("hd_filter_tokens")
-                        try:
-                            data, from_cache = serp_search(api_key, params, max_age)
-                            cached += from_cache
-                            used += not from_cache
-                            products = data.get("products") or []
-                        except RuntimeError as e:
-                            errors.append(f"{kw} @ {sname}: {e}")
-                            break
-                    if use_filter and token is None and not token_failed:
-                        token_name, token = find_special_token(data)
-                        if token:
-                            print(f"[hd-clearance] filtro detectado: {token_name} ({token})")
-                    for p in products:
-                        item = normalize(p, sid, sname, kw)
-                        k = (item["id"] or item["title"], sid)
-                        if k not in seen:
-                            seen.add(k)
-                            items.append(item)
-                    if len(products) < PAGE_SIZE:
-                        break
-                if not keywords:
-                    break
-            if not keywords:
+            if stop:
                 break
+            for st in targets:
+                n += 1
+                _sweep_status["progress"] = f"{n}/{total}: {kw} @ {RNAME[rid]} {st['name']}"
+                extra = {"hd_filter_tokens": token} if (token and use_filter) else None
+                try:
+                    its, u, c, first = fetch(api_key, opts, st, kw, pages, max_age, extra, sweep=True)
+                    used += u
+                    cached += c
+                    if extra and not its and not token_failed:
+                        token_failed, token = True, None
+                        print(f"[hd-clearance] filtro '{token_name}' sin resultados en '{kw}'; se desactiva")
+                        its, u, c, first = fetch(api_key, opts, st, kw, pages, max_age, None, sweep=True)
+                        used += u
+                        cached += c
+                except RuntimeError as e:
+                    errors.append(f"{kw} @ {st['name']}: {e}")
+                    if "Invalid API key" in str(e) or "run out" in str(e).lower():
+                        stop = True
+                        break
+                    continue
+                if use_filter and token is None and not token_failed and first:
+                    token_name, token = find_special_token(first)
+                    if token:
+                        print(f"[hd-clearance] filtro detectado: {token_name} ({token})")
+                add_unique(items, seen, its)
 
         result = {
             "t": time.time(),
             "day": time.strftime("%Y-%m-%d"),
             "reason": reason,
-            "stores": [list(s) for s in targets],
-            "keywords": parse_keywords(opts.get("sweep_keywords")),
+            "stores": [[s["sid"], s["name"]] for s in targets],
+            "keywords": keywords,
             "items": sort_items(items),
             "used": used,
             "cached": cached,
             "errors": errors,
             "filter": token_name if (token and not token_failed) else None,
         }
-        _write_json(SWEEP_FILE, result)
-        print(f"[hd-clearance] barrido listo: {len(items)} productos, {used} busquedas, {len(errors)} errores")
+        save_sweep(rid, result)
+        print(f"[hd-clearance] barrido {RNAME[rid]} listo: {len(items)} productos, {used} busquedas, {len(errors)} errores")
         return True
     finally:
-        _sweep_status.update(running=False, progress="")
+        _sweep_status.update(running=False, progress="", rid="")
         _sweep_lock.release()
 
 
-def start_sweep_thread(opts, reason):
+def start_sweep_thread(opts, reason, rid):
     if _sweep_status["running"]:
         return False
-    threading.Thread(target=run_sweep, args=(opts, reason), daemon=True).start()
+    threading.Thread(target=run_sweep, args=(opts, reason, rid), daemon=True).start()
     return True
 
 
@@ -501,13 +650,16 @@ def scheduler_loop():
     while True:
         try:
             opts = load_options()
-            hour = int(num(opts.get("sweep_hour")) if opts.get("sweep_hour") is not None else -1)
+            h = num(opts.get("sweep_hour"))
+            hour = int(h) if h is not None else -1
             if hour >= 0 and opts.get("serpapi_key"):
                 now = time.localtime()
                 today = time.strftime("%Y-%m-%d", now)
-                last = load_sweep()
-                if now.tm_hour == hour and last.get("day") != today and not _sweep_status["running"]:
-                    run_sweep(opts, reason="programado")
+                if now.tm_hour == hour and not _sweep_status["running"]:
+                    done = load_sweep()["r"]
+                    for rid in sweep_retailers(opts):
+                        if (done.get(rid) or {}).get("day") != today:
+                            run_sweep(opts, reason="programado", rid=rid)
         except Exception as e:  # noqa: BLE001
             print(f"[hd-clearance] error en el programador: {e!r}")
         time.sleep(60)
@@ -523,9 +675,9 @@ form{padding:12px 16px;display:grid;gap:10px;grid-template-columns:repeat(auto-f
 label{font-size:12px;color:#aaa;display:flex;flex-direction:column;gap:4px}
 input,select{font-size:16px;padding:8px;border-radius:8px;border:1px solid #333;background:#222;color:#eee}
 .chk{flex-direction:row;align-items:center;gap:6px;font-size:14px;color:#ddd}
-button,.btn{font-size:16px;padding:10px;border:0;border-radius:8px;background:#f96302;color:#fff;font-weight:700;text-align:center;text-decoration:none}
-.btn2{background:#333}
-.info{padding:8px 16px;font-size:13px;color:#aaa}.err{padding:4px 16px;color:#ff8a80;font-size:13px}
+button,.btn{font-size:15px;padding:10px;border:0;border-radius:8px;background:#f96302;color:#fff;font-weight:700;text-align:center;text-decoration:none}
+.btn-hd{background:#8a3a00}.btn-lowes{background:#004990}.btn-wm{background:#0071ce}
+.info{padding:6px 16px;font-size:13px;color:#aaa}.err{padding:4px 16px;color:#ff8a80;font-size:13px}
 .run{padding:10px 16px;background:#263238;color:#80deea;font-size:14px}
 .grid{display:grid;gap:10px;padding:12px 16px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
 .card{background:#1e1e1e;border-radius:12px;padding:10px;display:flex;gap:10px}
@@ -534,6 +686,8 @@ button,.btn{font-size:16px;padding:10px;border:0;border-radius:8px;background:#f
 .p{font-size:20px;font-weight:700;color:#ffb74d}.was{text-decoration:line-through;color:#888;font-size:13px;margin-left:6px}
 .badge{display:inline-block;background:#2e7d32;color:#fff;border-radius:6px;padding:1px 6px;font-size:12px;margin-left:6px}
 .end{background:#c62828}.sp{background:#6a1b9a}.s{font-size:12px;color:#aaa}.links a{color:#4fc3f7;font-size:12px;margin-right:10px}
+.rt{display:inline-block;border-radius:5px;padding:0 6px;font-size:11px;font-weight:700;color:#fff;margin-right:6px}
+.rt-hd{background:#f96302}.rt-lowes{background:#004990}.rt-wm{background:#0071ce}
 """
 
 
@@ -559,13 +713,27 @@ def page(title_view, body, refresh=None):
     )
 
 
-def filter_fields(form, stores, include_store_all=True):
-    sel = form.get("store", "all" if include_store_all else (stores[0][0] if stores else ""))
-    store_opts = "".join(
-        f'<option value="{esc(s)}"{" selected" if s == sel else ""}>{esc(s)} - {esc(n)}</option>' for s, n in stores
+def store_options(opts, sel, include_all=True):
+    out = []
+    if include_all:
+        out.append(("all", "Todas mis tiendas"))
+    for rid, rname in RETAILERS:
+        stores = store_list(opts, rid)
+        if not stores:
+            continue
+        if len(stores) > 1:
+            out.append((f"r:{rid}", f"{rname}: todas"))
+        for s in stores:
+            out.append((s["key"], f"{rname} · {s['sid']} - {s['name']}"))
+    return "".join(
+        f'<option value="{esc(v)}"{" selected" if v == sel else ""}>{esc(t)}</option>' for v, t in out
     )
-    if include_store_all:
-        store_opts += f'<option value="all"{" selected" if sel == "all" else ""}>Todas mis tiendas</option>'
+
+
+def filter_fields(form, opts, default_sel="all"):
+    sel = form.get("store", default_sel)
+    if sel.isdigit():
+        sel = "hd:" + sel
     endings_sel = set(form.get("end_list", []))
     end_boxes = "".join(
         f'<label class="chk"><input type="checkbox" name="end" value="{e}"{" checked" if e in endings_sel else ""}>.{e}</label>'
@@ -573,17 +741,19 @@ def filter_fields(form, stores, include_store_all=True):
     )
     chk = lambda name: " checked" if form.get(name) == "1" else ""  # noqa: E731
     return (
-        f"<label>Tienda<select name='store'>{store_opts}</select></label>"
+        f"<label>Tienda<select name='store'>{store_options(opts, sel)}</select></label>"
         f"<label>% descuento minimo<input name='min_pct' type='number' min='0' max='100' value='{esc(form.get('min_pct', ''))}'></label>"
         f"<label>Precio maximo $<input name='max_price' type='number' min='0' step='0.01' value='{esc(form.get('max_price', ''))}'></label>"
         f"<label>Precio termina en<span style='display:flex;gap:10px;flex-wrap:wrap'>{end_boxes}</span></label>"
         f"<label class='chk'><input type='checkbox' name='stock' value='1'{chk('stock')}>Solo con stock en tienda</label>"
-        f"<label class='chk'><input type='checkbox' name='special' value='1'{chk('special')}>Solo con etiqueta Clearance / Special Buy</label>"
+        f"<label class='chk'><input type='checkbox' name='special' value='1'{chk('special')}>Solo con etiqueta Clearance / Special Buy / Rollback</label>"
     )
 
 
 def card(it):
-    amz_q = urllib.parse.quote_plus(f"{it.get('brand', '')} {it.get('model', '')}".strip() or it.get("title", ""))
+    rid = it.get("retailer", "hd")
+    q = it.get("upc") or f"{it.get('brand', '')} {it.get('model', '')}".strip() or it.get("title", "")[:80]
+    amz_q = urllib.parse.quote_plus(q)
     img = f"<img src='{esc(it['thumb'])}' loading='lazy' alt=''>" if it.get("thumb") else "<img alt=''>"
     pct = it.get("pct") or 0
     badge = f"<span class='badge'>-{pct:.0f}%</span>" if pct else ""
@@ -597,12 +767,12 @@ def card(it):
     return (
         "<div class='card'>"
         f"{img}<div style='min-width:0'>"
-        f"<div class='t'>{esc(it.get('title'))}</div>"
+        f"<div class='t'><span class='rt rt-{esc(rid)}'>{esc(RNAME.get(rid, rid))}</span>{esc(it.get('title'))}</div>"
         f"<div><span class='p'>{money(it.get('price'))}</span><span class='was'>{was_html}</span>{badge}{end_badge}{sp}</div>"
         f"<div class='s'>{esc(stock)} · {esc(it.get('store_name'))} (#{esc(it.get('store_id'))}){kw}</div>"
         f"<div class='s'>{esc(it.get('brand'))} {esc(it.get('model'))}</div>"
         "<div class='links'>"
-        f"<a href='{esc(it.get('link'))}' target='_blank' rel='noopener'>Home Depot</a>"
+        f"<a href='{esc(it.get('link'))}' target='_blank' rel='noopener'>{esc(RNAME.get(rid, 'Tienda'))}</a>"
         f"<a href='https://www.amazon.com/s?k={amz_q}' target='_blank' rel='noopener'>Amazon</a>"
         f"<a href='https://keepa.com/#!search/1-{amz_q}' target='_blank' rel='noopener'>Keepa</a>"
         "</div></div></div>"
@@ -617,16 +787,16 @@ def searches_line(opts):
 
 
 def render_search(opts, form, results=None, error=None):
-    stores = parse_stores(opts.get("stores"))
-    if "store" not in form and stores:
-        form = dict(form, store=stores[0][0])
+    hd = store_list(opts, "hd")
+    default = hd[0]["key"] if hd else (store_list(opts)[0]["key"] if store_list(opts) else "all")
     body = [
         "<form method='get'><input type='hidden' name='view' value='search'>",
         f"<label>Buscar (separa con comas)<input name='q' value='{esc(form.get('q', ''))}' placeholder='drill, faucet, ceiling fan'></label>",
-        filter_fields(form, stores),
+        filter_fields(form, opts, default),
         f"<label>Paginas por busqueda (1-{MAX_PAGES})<input name='pages' type='number' min='1' max='{MAX_PAGES}' value='{esc(form.get('pages', '1'))}'></label>",
         f"<label class='chk'><input type='checkbox' name='fresh' value='1'{' checked' if form.get('fresh') == '1' else ''}>Ignorar cache (gasta busquedas)</label>",
         "<button type='submit'>Buscar</button></form>",
+        "<div class='info'>Cada palabra × tienda × pagina = 1 busqueda. 'Todas mis tiendas' busca en todas a la vez.</div>",
         searches_line(opts),
     ]
     if error:
@@ -643,49 +813,67 @@ def render_search(opts, form, results=None, error=None):
 
 
 def render_deals(opts, form, notice=None):
-    stores = parse_stores(opts.get("stores"))
-    sweep = load_sweep()
-    targets = sweep_targets(opts)
+    sweep = load_sweep()["r"]
     keywords = parse_keywords(opts.get("sweep_keywords"))
     pages = max(1, min(5, int(num(opts.get("sweep_pages")) or 1)))
-    cost = len(keywords) * len(targets) * pages
-    hour = num(opts.get("sweep_hour"))
-    sched = f"todos los dias a las {int(hour)}:00" if hour is not None and hour >= 0 else "desactivado"
+    h = num(opts.get("sweep_hour"))
+    auto = sweep_retailers(opts)
+    if h is not None and h >= 0 and auto:
+        sched = f"todos los dias a las {int(h)}:00 ({', '.join(RNAME[r] for r in auto)})"
+    else:
+        sched = "desactivado (solo a mano)"
     running = _sweep_status["running"]
 
     body = []
     if running:
-        body.append(f"<div class='run'>⏳ Barrido en curso… {esc(_sweep_status['progress'])} (esta pagina se actualiza sola)</div>")
+        body.append(
+            f"<div class='run'>⏳ Barrido {esc(RNAME.get(_sweep_status['rid'], ''))} en curso… "
+            f"{esc(_sweep_status['progress'])} (esta pagina se actualiza sola)</div>"
+        )
     if notice:
         body.append(f"<div class='run'>{esc(notice)}</div>")
+    buttons = []
+    for rid, rname in RETAILERS:
+        targets = sweep_targets(opts, rid)
+        if targets:
+            cost = len(keywords) * len(targets) * pages
+            buttons.append(f"<a class='btn btn-{rid}' href='?view=deals&sweep={rid}'>Barrer {esc(rname)} (~{cost})</a>")
     body += [
         "<form method='get'><input type='hidden' name='view' value='deals'>",
-        filter_fields(form, stores),
+        filter_fields(form, opts),
         "<button type='submit'>Filtrar</button>",
-        f"<a class='btn btn2' href='?view=deals&sweep=1'>Barrer ahora (~{cost} busquedas)</a>",
+        "".join(buttons),
         "</form>",
         searches_line(opts),
-        f"<div class='info'>Barrido automatico: {esc(sched)} · {len(keywords)} categorias × "
-        f"{len(targets)} tienda(s) × {pages} pag ≈ {cost} busquedas (las repetidas en menos de 20 h salen del cache)</div>",
+        f"<div class='info'>Barrido automatico: {esc(sched)} · {len(keywords)} categorias × {pages} pag "
+        "por tienda (lo repetido en menos de 20 h sale del cache)</div>",
     ]
     if not sweep:
         body.append(
-            "<div class='info'>Todavia no hay barrido. Toca <b>Barrer ahora</b> para hacer el primero, "
-            "o espera al barrido automatico.</div>"
+            "<div class='info'>Todavia no hay barridos. Toca un boton <b>Barrer</b> para hacer el primero.</div>"
         )
         return page("deals", "".join(body), refresh=15 if running else None)
 
+    items, errs = [], []
+    for rid, rname in RETAILERS:
+        r = sweep.get(rid)
+        if not r:
+            continue
+        for it in r.get("items", []):
+            it.setdefault("retailer", rid)
+        items += r.get("items", [])
+        when = time.strftime("%d/%m %I:%M %p", time.localtime(r.get("t", 0)))
+        flt = f" · filtro: {esc(r['filter'])}" if r.get("filter") else ""
+        body.append(
+            f"<div class='info'><span class='rt rt-{rid}'>{esc(rname)}</span> ultimo barrido <b>{esc(when)}</b> "
+            f"({esc(r.get('reason', ''))}) · {len(r.get('items', []))} productos · "
+            f"{r.get('used', 0)} busquedas · {r.get('cached', 0)} desde cache{flt}</div>"
+        )
+        errs += [f"{rname}: {e}" for e in (r.get("errors") or [])]
+
     f = read_filters(form)
-    items = sweep.get("items", [])
-    shown = [it for it in items if matches(it, f)]
-    when = time.strftime("%d/%m %I:%M %p", time.localtime(sweep.get("t", 0)))
-    flt = f" · filtro usado: {esc(sweep['filter'])}" if sweep.get("filter") else ""
-    body.append(
-        f"<div class='info'>Ultimo barrido: <b>{esc(when)}</b> ({esc(sweep.get('reason', ''))}) · "
-        f"{len(items)} productos revisados · {sweep.get('used', 0)} busquedas usadas · "
-        f"{sweep.get('cached', 0)} desde cache{flt} · <b>{len(shown)}</b> cumplen tus filtros</div>"
-    )
-    errs = sweep.get("errors") or []
+    shown = sort_items([it for it in items if matches(it, f)])
+    body.append(f"<div class='info'><b>{len(shown)}</b> de {len(items)} productos cumplen tus filtros</div>")
     body += [f"<div class='err'>{esc(e)}</div>" for e in errs[:5]]
     if len(errs) > 5:
         body.append(f"<div class='err'>… y {len(errs) - 5} errores mas (ver Log de la app)</div>")
@@ -720,14 +908,21 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if view == "deals":
                 notice = None
-                if form.get("sweep") == "1":
-                    if not opts.get("serpapi_key"):
+                rid = form.get("sweep")
+                if rid == "1":
+                    rid = "hd"
+                if rid:
+                    if rid not in RNAME:
+                        notice = "Tienda de barrido no valida."
+                    elif not opts.get("serpapi_key"):
                         notice = "Falta la API key de SerpApi en Configuration."
-                    elif start_sweep_thread(opts, "manual"):
+                    elif not sweep_targets(opts, rid):
+                        notice = f"No hay tiendas de {RNAME[rid]} en Configuration."
+                    elif start_sweep_thread(opts, "manual", rid):
                         time.sleep(1)
-                        notice = "Barrido iniciado. Tarda unos minutos; puedes cerrar esta pagina."
+                        notice = f"Barrido de {RNAME[rid]} iniciado. Tarda unos minutos; puedes cerrar esta pagina."
                     else:
-                        notice = "Ya hay un barrido en curso."
+                        notice = "Ya hay un barrido en curso. Espera a que termine."
                 return self._send(200, render_deals(opts, form, notice))
             if not form.get("q"):
                 return self._send(200, render_search(opts, form))
@@ -747,8 +942,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     opts = load_options()
     print(
-        f"[hd-clearance] v0.2 en puerto {PORT}; tiendas: {parse_stores(opts.get('stores'))}; "
-        f"barrido: {sweep_targets(opts)} a las {opts.get('sweep_hour')}h; TZ={os.environ.get('TZ', '?')}"
+        f"[hd-clearance] v0.3 en puerto {PORT}; tiendas: {[s['key'] for s in store_list(opts)]}; "
+        f"barrido auto: {sweep_retailers(opts)} a las {opts.get('sweep_hour')}h; TZ={os.environ.get('TZ', '?')}"
     )
     if not opts.get("serpapi_key"):
         print("[hd-clearance] AVISO: falta serpapi_key en Configuration")
