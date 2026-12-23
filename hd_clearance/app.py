@@ -21,6 +21,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 OPTIONS_FILE = os.environ.get("HDC_OPTIONS", "/data/options.json")
 CACHE_FILE = os.environ.get("HDC_CACHE", "/data/cache.json")
 SWEEP_FILE = os.environ.get("HDC_SWEEP", "/data/sweep.json")
+AMZ_FILE = os.environ.get("HDC_AMZ", "/data/amazon.json")
+SP_ENDPOINT = os.environ.get("HDC_SP_ENDPOINT", "https://sellingpartnerapi-na.amazon.com")
+LWA_URL = os.environ.get("HDC_LWA_URL", "https://api.amazon.com/auth/o2/token")
+MARKETPLACE = "ATVPDKIKX0DER"  # amazon.com
+AMZ_TTL = 24 * 3600
 PORT = int(os.environ.get("HDC_PORT", "8099"))
 SERPAPI_URL = "https://serpapi.com/search.json"
 ACCOUNT_URL = "https://serpapi.com/account.json"
@@ -68,6 +73,13 @@ def load_options():
     opts.setdefault("sweep_use_clearance_filter", True)
     opts.setdefault("lowes_only_on_sale", True)
     opts.setdefault("walmart_only_walmart_seller", True)
+    opts.setdefault("sp_client_id", "")
+    opts.setdefault("sp_client_secret", "")
+    opts.setdefault("sp_refresh_token", "")
+    opts.setdefault("sp_seller_id", "")
+    opts.setdefault("roi_tax_pct", 7.0)
+    opts.setdefault("roi_prep_cost", 1.0)
+    opts.setdefault("roi_max_items", 40)
     return opts
 
 
@@ -178,7 +190,7 @@ def cache_put(key, data):
 
 # ---------------------------------------------------------------- SerpApi
 def http_json(url, timeout=60):
-    req = urllib.request.Request(url, headers={"User-Agent": "hd-clearance-ha-app/0.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "hd-clearance-ha-app/0.4"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -510,7 +522,33 @@ def read_filters(form):
         "stock": form.get("stock") == "1",
         "special": form.get("special") == "1",
         "store": form.get("store", ""),
+        "roi_min": num(form.get("roi_min")),
+        "sort": form.get("sort", ""),
+        "sellable": form.get("sellable") == "1",
     }
+
+
+def finalize(items, f, amz, opts):
+    """Filtros que dependen de Amazon (ROI, se puede vender) y orden."""
+    out = []
+    for it in items:
+        if not matches(it, f):
+            continue
+        e = amz.get(amz_key(it))
+        r = roi_calc(it, e, opts)
+        it["_roi"] = r[2] if r else None
+        if f.get("roi_min") is not None and (it["_roi"] is None or it["_roi"] < f["roi_min"]):
+            continue
+        if f.get("sellable") and not (e and e.get("restricted") is False):
+            continue
+        out.append(it)
+    if f.get("sort") == "roi":
+        out.sort(key=lambda it: (it["_roi"] is None, -(it["_roi"] or 0)))
+    elif f.get("sort") == "price":
+        out.sort(key=lambda it: it.get("price") or 0)
+    else:
+        sort_items(out)
+    return out
 
 
 def sort_items(items):
@@ -665,6 +703,341 @@ def scheduler_loop():
         time.sleep(60)
 
 
+# ---------------------------------------------------------------- Amazon SP-API (ROI)
+_sp_token = {"value": None, "exp": 0}
+_sp_lock = threading.Lock()
+_sp_last = {}
+_amz_lock = threading.Lock()
+_roi_lock = threading.Lock()
+_roi_status = {"running": False, "progress": ""}
+
+SP_PACE = {  # segundos minimos entre llamadas, segun los limites de Amazon
+    "catalog": 0.6,
+    "offers": 10.5,
+    "fees": 2.2,
+    "restrictions": 0.25,
+}
+
+
+def sp_configured(opts):
+    return all(str(opts.get(k) or "").strip() for k in ("sp_client_id", "sp_client_secret", "sp_refresh_token"))
+
+
+def _sp_pace(kind):
+    wait = SP_PACE.get(kind, 0.5) - (time.time() - _sp_last.get(kind, 0))
+    if wait > 0:
+        time.sleep(wait)
+    _sp_last[kind] = time.time()
+
+
+def sp_access_token(opts, force=False):
+    with _sp_lock:
+        if not force and _sp_token["value"] and time.time() < _sp_token["exp"] - 120:
+            return _sp_token["value"]
+        body = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": str(opts.get("sp_refresh_token") or "").strip(),
+            "client_id": str(opts.get("sp_client_id") or "").strip(),
+            "client_secret": str(opts.get("sp_client_secret") or "").strip(),
+        }).encode()
+        req = urllib.request.Request(LWA_URL, data=body, method="POST",
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read().decode("utf-8")).get("error_description", str(e))
+            except Exception:  # noqa: BLE001
+                msg = str(e)
+            raise RuntimeError(f"Amazon rechazo las credenciales (revisa Client ID, Secret y Refresh Token): {msg}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise RuntimeError(f"No se pudo conectar con Amazon: {e}") from None
+        _sp_token.update(value=data.get("access_token"), exp=time.time() + int(data.get("expires_in", 3600)))
+        return _sp_token["value"]
+
+
+def sp_call(opts, kind, method, path, params=None, body=None):
+    url = SP_ENDPOINT + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    data = json.dumps(body).encode() if body is not None else None
+    refreshed = False
+    for attempt in range(4):
+        _sp_pace(kind)
+        token = sp_access_token(opts, force=refreshed)
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "x-amz-access-token": token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "HDClearance/0.4 (Language=Python)",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            if e.code == 429 or e.code >= 500:
+                time.sleep([3, 8, 15, 30][attempt])
+                continue
+            if e.code in (401, 403) and not refreshed and "token" in raw.lower():
+                refreshed = True
+                continue
+            if e.code == 404:
+                try:
+                    return json.loads(raw)
+                except ValueError:
+                    return {}
+            try:
+                errs = json.loads(raw).get("errors") or []
+                msg = "; ".join(str(x.get("message") or x.get("code")) for x in errs) or raw[:200]
+            except ValueError:
+                msg = raw[:200]
+            raise RuntimeError(f"Amazon {e.code}: {msg}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if attempt < 3:
+                time.sleep(3)
+                continue
+            raise RuntimeError(f"No se pudo conectar con Amazon: {e}") from None
+    raise RuntimeError("Amazon esta limitando las consultas (429). Intenta en unos minutos.")
+
+
+def amz_key(it):
+    return f"{it.get('retailer', 'hd')}:{it.get('id') or it.get('title', '')[:60]}"
+
+
+def load_amz():
+    return _read_json(AMZ_FILE, {})
+
+
+def save_amz_entries(entries):
+    with _amz_lock:
+        d = load_amz()
+        now = time.time()
+        d = {k: v for k, v in d.items() if now - v.get("t", 0) < 14 * 86400}
+        d.update(entries)
+        _write_json(AMZ_FILE, d)
+
+
+def _alnum(s):
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _summary(c):
+    s = c.get("summaries") or [{}]
+    return s[0] if s else {}
+
+
+def _rank(c):
+    for sr in c.get("salesRanks") or []:
+        for grp in ("displayGroupRanks", "classificationRanks"):
+            ranks = sr.get(grp) or []
+            if ranks:
+                return ranks[0].get("rank"), ranks[0].get("title", "")
+    return None, ""
+
+
+def _catalog_entry(c, match):
+    s = _summary(c)
+    rank, cat = _rank(c)
+    return {"asin": c.get("asin"), "amz_title": s.get("itemName", ""), "match": match, "rank": rank, "rank_cat": cat}
+
+
+def match_by_upc(opts, items):
+    """Busca hasta 20 UPC a la vez. Devuelve {amz_key: entrada}."""
+    out = {}
+    upcs = {}
+    for it in items:
+        u = re.sub(r"\D", "", it.get("upc") or "")
+        if u:
+            upcs[u.lstrip("0")] = it
+    keys = list(upcs)
+    for i in range(0, len(keys), 20):
+        chunk = keys[i:i + 20]
+        res = sp_call(opts, "catalog", "GET", "/catalog/2022-04-01/items", {
+            "marketplaceIds": MARKETPLACE, "identifiersType": "UPC",
+            "identifiers": ",".join(re.sub(r"\D", "", upcs[k]["upc"]) for k in chunk),
+            "includedData": "summaries,salesRanks,identifiers", "pageSize": 20,
+        })
+        for c in res.get("items") or []:
+            ids = []
+            for grp in c.get("identifiers") or []:
+                ids += [str(x.get("identifier", "")).lstrip("0") for x in grp.get("identifiers") or []]
+            for k in chunk:
+                if k in ids and amz_key(upcs[k]) not in out:
+                    out[amz_key(upcs[k])] = _catalog_entry(c, "UPC")
+    return out
+
+
+def match_by_keywords(opts, it):
+    model = (it.get("model") or "").strip()
+    brand = (it.get("brand") or "").strip()
+    kw = f"{brand} {model}".strip() if model else (it.get("title") or "")[:90]
+    kw = kw.replace(",", " ")
+    if not kw:
+        return None
+    res = sp_call(opts, "catalog", "GET", "/catalog/2022-04-01/items", {
+        "marketplaceIds": MARKETPLACE, "keywords": kw,
+        "includedData": "summaries,salesRanks", "pageSize": 5,
+    })
+    cands = res.get("items") or []
+    if not cands:
+        return None
+    if model:
+        m = _alnum(model)
+        for c in cands:
+            s = _summary(c)
+            if m and m in (_alnum(s.get("modelNumber")), _alnum(s.get("partNumber"))):
+                return _catalog_entry(c, "modelo")
+        for c in cands:
+            if m and len(m) >= 4 and m in _alnum(_summary(c).get("itemName")):
+                return _catalog_entry(c, "modelo en titulo")
+        return None  # sin coincidencia segura: mejor no adivinar
+    return _catalog_entry(cands[0], "aprox")
+
+
+def _money_amt(m):
+    return num((m or {}).get("Amount")) if isinstance(m, dict) else None
+
+
+def fetch_offers(opts, asins):
+    out = {}
+    for i in range(0, len(asins), 20):
+        chunk = asins[i:i + 20]
+        body = {"requests": [{
+            "uri": f"/products/pricing/v0/items/{a}/offers", "method": "GET",
+            "MarketplaceId": MARKETPLACE, "ItemCondition": "New", "CustomerType": "Consumer",
+        } for a in chunk]}
+        res = sp_call(opts, "offers", "POST", "/batches/products/pricing/v0/itemOffers", body=body)
+        for r in res.get("responses") or []:
+            asin = (r.get("request") or {}).get("Asin")
+            payload = ((r.get("body") or {}).get("payload")) or {}
+            summ = payload.get("Summary") or {}
+            price = None
+            for bb in summ.get("BuyBoxPrices") or []:
+                if str(bb.get("condition", "")).lower() == "new":
+                    price = _money_amt(bb.get("LandedPrice")) or _money_amt(bb.get("ListingPrice"))
+                    break
+            if price is None:
+                lows = [(_money_amt(lp.get("LandedPrice")) or _money_amt(lp.get("ListingPrice")))
+                        for lp in summ.get("LowestPrices") or [] if str(lp.get("condition", "")).lower() == "new"]
+                lows = [x for x in lows if x]
+                price = min(lows) if lows else None
+            fba = sum(int(o.get("OfferCount") or 0) for o in summ.get("NumberOfOffers") or []
+                      if str(o.get("fulfillmentChannel", "")).lower() == "amazon")
+            if asin:
+                out[asin] = {"amz_price": price, "offers": summ.get("TotalOfferCount"), "fba_offers": fba}
+    return out
+
+
+def fetch_fees(opts, prices):
+    """prices: {asin: precio}. Devuelve {asin: fee total FBA}."""
+    out = {}
+    pairs = [(a, p) for a, p in prices.items() if p]
+    for i in range(0, len(pairs), 20):
+        body = [{
+            "FeesEstimateRequest": {
+                "MarketplaceId": MARKETPLACE, "IsAmazonFulfilled": True, "Identifier": a,
+                "PriceToEstimateFees": {"ListingPrice": {"CurrencyCode": "USD", "Amount": round(p, 2)}},
+            },
+            "IdType": "ASIN", "IdValue": a,
+        } for a, p in pairs[i:i + 20]]
+        res = sp_call(opts, "fees", "POST", "/products/fees/v0/feesEstimate", body=body)
+        for r in res if isinstance(res, list) else []:
+            ident = r.get("FeesEstimateIdentifier") or {}
+            fee = _money_amt(((r.get("FeesEstimate") or {}).get("TotalFeesEstimate")))
+            if r.get("Status") == "Success" and ident.get("IdValue"):
+                out[ident["IdValue"]] = fee
+    return out
+
+
+def fetch_restriction(opts, asin):
+    seller = str(opts.get("sp_seller_id") or "").strip()
+    if not seller:
+        return None, ""
+    res = sp_call(opts, "restrictions", "GET", "/listings/2021-08-01/restrictions", {
+        "asin": asin, "sellerId": seller, "marketplaceIds": MARKETPLACE, "conditionType": "new_new",
+    })
+    rs = res.get("restrictions") or []
+    if not rs:
+        return False, ""
+    reasons = rs[0].get("reasons") or [{}]
+    return True, str(reasons[0].get("reasonCode") or reasons[0].get("message") or "restringido")
+
+
+def run_roi(opts, items):
+    """Busca en Amazon los productos indicados y guarda precio, fees, BSR y restricciones."""
+    if not _roi_lock.acquire(blocking=False):
+        return False
+    try:
+        _roi_status.update(running=True, progress="buscando productos en Amazon")
+        entries, errors = {}, []
+        now = time.time()
+        try:
+            upc_items = [it for it in items if it.get("upc")]
+            if upc_items:
+                entries.update(match_by_upc(opts, upc_items))
+            for n, it in enumerate(items, 1):
+                k = amz_key(it)
+                if k in entries:
+                    continue
+                _roi_status["progress"] = f"buscando en Amazon {n}/{len(items)}"
+                e = match_by_keywords(opts, it)
+                entries[k] = e or {"asin": None, "match": "sin coincidencia"}
+            asins = sorted({e["asin"] for e in entries.values() if e.get("asin")})
+            _roi_status["progress"] = f"precios de {len(asins)} productos (Amazon permite pocos por minuto)"
+            offers = fetch_offers(opts, asins) if asins else {}
+            _roi_status["progress"] = "calculando fees de FBA"
+            fees = fetch_fees(opts, {a: (offers.get(a) or {}).get("amz_price") for a in asins}) if asins else {}
+            restr = {}
+            if str(opts.get("sp_seller_id") or "").strip():
+                for n, a in enumerate(asins, 1):
+                    _roi_status["progress"] = f"revisando si puedes vender {n}/{len(asins)}"
+                    try:
+                        restr[a] = fetch_restriction(opts, a)
+                    except RuntimeError as ex:
+                        restr[a] = (None, str(ex)[:80])
+            for k, e in entries.items():
+                a = e.get("asin")
+                e.update(offers.get(a) or {})
+                e["fees"] = fees.get(a)
+                if a in restr:
+                    e["restricted"], e["reason"] = restr[a]
+                e["t"] = now
+        except RuntimeError as ex:
+            errors.append(str(ex))
+            print(f"[hd-clearance] ROI: {ex}")
+        if entries:
+            for e in entries.values():
+                e.setdefault("t", now)
+            save_amz_entries(entries)
+        _roi_status["last_error"] = errors[0] if errors else ""
+        print(f"[hd-clearance] ROI listo: {len(entries)} productos, {len(errors)} errores")
+        return True
+    finally:
+        _roi_status.update(running=False, progress="")
+        _roi_lock.release()
+
+
+def start_roi_thread(opts, items):
+    if _roi_status["running"]:
+        return False
+    threading.Thread(target=run_roi, args=(opts, items), daemon=True).start()
+    return True
+
+
+def roi_calc(it, e, opts):
+    """Devuelve (costo, ganancia, roi%) o None si faltan datos."""
+    if not e or not e.get("asin") or e.get("amz_price") is None or e.get("fees") is None or it.get("price") is None:
+        return None
+    tax = float(num(opts.get("roi_tax_pct")) or 0)
+    prep = float(num(opts.get("roi_prep_cost")) or 0)
+    cost = it["price"] * (1 + tax / 100) + prep
+    profit = e["amz_price"] - e["fees"] - cost
+    return cost, profit, (profit / cost * 100 if cost > 0 else None)
+
+
 # ---------------------------------------------------------------- HTML
 CSS = """
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#111;color:#eee}
@@ -688,6 +1061,9 @@ button,.btn{font-size:15px;padding:10px;border:0;border-radius:8px;background:#f
 .end{background:#c62828}.sp{background:#6a1b9a}.s{font-size:12px;color:#aaa}.links a{color:#4fc3f7;font-size:12px;margin-right:10px}
 .rt{display:inline-block;border-radius:5px;padding:0 6px;font-size:11px;font-weight:700;color:#fff;margin-right:6px}
 .rt-hd{background:#f96302}.rt-lowes{background:#004990}.rt-wm{background:#0071ce}
+.amz{margin-top:4px;padding:4px 6px;border-radius:6px;background:#2a2a2a;font-size:12px;color:#ddd}
+.amz b.pos{color:#69f0ae}.amz b.neg{color:#ff8a80}.lock{color:#ffb74d}.okv{color:#69f0ae}
+.btn-roi{background:#2e7d32}
 """
 
 
@@ -699,12 +1075,12 @@ def money(v):
     return "$" + f"{v:,.2f}" if v is not None else ""
 
 
-def page(title_view, body, refresh=None):
+def page(title_view, body, refresh=None, refresh_url="?view=deals"):
     nav = (
         f"<a href='?view=deals' class='{'on' if title_view == 'deals' else ''}'>Mejores ofertas</a>"
         f"<a href='?view=search' class='{'on' if title_view == 'search' else ''}'>Buscar</a>"
     )
-    meta = f"<meta http-equiv='refresh' content='{refresh};url=?view=deals'>" if refresh else ""
+    meta = f"<meta http-equiv='refresh' content='{refresh};url={esc(refresh_url)}'>" if refresh else ""
     return (
         "<!doctype html><html lang='es'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -747,10 +1123,47 @@ def filter_fields(form, opts, default_sel="all"):
         f"<label>Precio termina en<span style='display:flex;gap:10px;flex-wrap:wrap'>{end_boxes}</span></label>"
         f"<label class='chk'><input type='checkbox' name='stock' value='1'{chk('stock')}>Solo con stock en tienda</label>"
         f"<label class='chk'><input type='checkbox' name='special' value='1'{chk('special')}>Solo con etiqueta Clearance / Special Buy / Rollback</label>"
+        f"<label>ROI minimo % (Amazon)<input name='roi_min' type='number' step='1' value='{esc(form.get('roi_min', ''))}'></label>"
+        f"<label class='chk'><input type='checkbox' name='sellable' value='1'{chk('sellable')}>Solo los que puedo vender en Amazon</label>"
+        "<label>Ordenar por<select name='sort'>"
+        + "".join(
+            f'<option value="{v}"{" selected" if form.get("sort", "") == v else ""}>{t}</option>'
+            for v, t in (("", "Mayor % descuento"), ("roi", "Mayor ROI Amazon"), ("price", "Precio mas bajo"))
+        )
+        + "</select></label>"
     )
 
 
-def card(it):
+def amz_block(it, e, opts):
+    if not e:
+        return ""
+    if not e.get("asin"):
+        return "<div class='amz'>Amazon: no encontre el mismo producto</div>"
+    parts = [f"<a href='https://www.amazon.com/dp/{esc(e['asin'])}' target='_blank' rel='noopener'>{esc(e['asin'])}</a>"]
+    if e.get("amz_price") is not None:
+        parts.append(f"precio {money(e['amz_price'])}")
+    else:
+        parts.append("sin precio Buy Box")
+    if e.get("fees") is not None:
+        parts.append(f"fees {money(e['fees'])}")
+    r = roi_calc(it, e, opts)
+    if r:
+        cls = "pos" if r[1] > 0 else "neg"
+        parts.append(f"ganancia <b class='{cls}'>{money(r[1])}</b> · ROI <b class='{cls}'>{r[2]:.0f}%</b>")
+    if e.get("rank"):
+        parts.append(f"BSR #{int(e['rank']):,} {esc(e.get('rank_cat', ''))}")
+    if e.get("offers") is not None:
+        parts.append(f"{e['offers']} vendedores ({e.get('fba_offers', 0)} FBA)")
+    if e.get("restricted") is True:
+        parts.append(f"<span class='lock'>🔒 {esc(e.get('reason', 'restringido'))}</span>")
+    elif e.get("restricted") is False:
+        parts.append("<span class='okv'>✅ puedes vender</span>")
+    if e.get("match") and e["match"] not in ("UPC", "modelo"):
+        parts.append(f"<i>coincidencia: {esc(e['match'])}</i>")
+    return "<div class='amz'>" + " · ".join(parts) + "</div>"
+
+
+def card(it, amz=None, opts=None):
     rid = it.get("retailer", "hd")
     q = it.get("upc") or f"{it.get('brand', '')} {it.get('model', '')}".strip() or it.get("title", "")[:80]
     amz_q = urllib.parse.quote_plus(q)
@@ -775,7 +1188,9 @@ def card(it):
         f"<a href='{esc(it.get('link'))}' target='_blank' rel='noopener'>{esc(RNAME.get(rid, 'Tienda'))}</a>"
         f"<a href='https://www.amazon.com/s?k={amz_q}' target='_blank' rel='noopener'>Amazon</a>"
         f"<a href='https://keepa.com/#!search/1-{amz_q}' target='_blank' rel='noopener'>Keepa</a>"
-        "</div></div></div>"
+        "</div>"
+        f"{amz_block(it, (amz or {}).get(amz_key(it)), opts or {})}"
+        "</div></div>"
     )
 
 
@@ -803,17 +1218,47 @@ def render_search(opts, form, results=None, error=None):
         body.append(f"<div class='err'>{esc(error)}</div>")
     if results is not None:
         items, used, cached, errors, shown = results
+        amz = load_amz()
         body.append(
             f"<div class='info'>{len(shown)} de {len(items)} productos cumplen los filtros · "
             f"{used} busquedas usadas · {cached} desde cache</div>"
         )
         body += [f"<div class='err'>{esc(e)}</div>" for e in errors]
-        body.append("<div class='grid'>" + "".join(card(it) for it in shown) + "</div>")
+        body.append("<div class='grid'>" + "".join(card(it, amz, opts) for it in shown) + "</div>")
     return page("search", "".join(body))
 
 
-def render_deals(opts, form, notice=None):
+def collect_sweep_items(sweep):
+    items = []
+    for rid, _ in RETAILERS:
+        for it in (sweep.get(rid) or {}).get("items", []):
+            it.setdefault("retailer", rid)
+            items.append(it)
+    return items
+
+
+def roi_candidates(opts, shown, amz):
+    """Primeros productos del filtro actual sin datos recientes de Amazon."""
+    limit = int(num(opts.get("roi_max_items")) or 40)
+    now = time.time()
+    out, seen = [], set()
+    for it in shown:
+        k = amz_key(it)
+        if k in seen:
+            continue
+        seen.add(k)
+        e = amz.get(k)
+        if e and now - e.get("t", 0) < AMZ_TTL:
+            continue
+        out.append(it)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def render_deals(opts, form, notice=None, query=""):
     sweep = load_sweep()["r"]
+    amz = load_amz()
     keywords = parse_keywords(opts.get("sweep_keywords"))
     pages = max(1, min(5, int(num(opts.get("sweep_pages")) or 1)))
     h = num(opts.get("sweep_hour"))
@@ -822,22 +1267,37 @@ def render_deals(opts, form, notice=None):
         sched = f"todos los dias a las {int(h)}:00 ({', '.join(RNAME[r] for r in auto)})"
     else:
         sched = "desactivado (solo a mano)"
-    running = _sweep_status["running"]
+    running = _sweep_status["running"] or _roi_status["running"]
 
     body = []
-    if running:
+    if _sweep_status["running"]:
         body.append(
             f"<div class='run'>⏳ Barrido {esc(RNAME.get(_sweep_status['rid'], ''))} en curso… "
             f"{esc(_sweep_status['progress'])} (esta pagina se actualiza sola)</div>"
         )
+    if _roi_status["running"]:
+        body.append(f"<div class='run'>⏳ Consultando Amazon… {esc(_roi_status['progress'])}</div>")
+    elif _roi_status.get("last_error"):
+        body.append(f"<div class='err'>Amazon: {esc(_roi_status['last_error'])}</div>")
     if notice:
         body.append(f"<div class='run'>{esc(notice)}</div>")
+
+    f = read_filters(form)
+    items = collect_sweep_items(sweep)
+    shown = finalize(items, f, amz, opts)
+    q = "&".join(p for p in query.split("&") if p and not p.startswith(("roi=", "sweep="))) or "view=deals"
+    rurl = "?" + q
+
     buttons = []
     for rid, rname in RETAILERS:
         targets = sweep_targets(opts, rid)
         if targets:
             cost = len(keywords) * len(targets) * pages
             buttons.append(f"<a class='btn btn-{rid}' href='?view=deals&sweep={rid}'>Barrer {esc(rname)} (~{cost})</a>")
+    if sp_configured(opts) and shown:
+        n = len(roi_candidates(opts, shown, amz))
+        if n:
+            buttons.append(f"<a class='btn btn-roi' href='?{esc(q)}&roi=1'>Calcular ROI Amazon ({n} de este filtro)</a>")
     body += [
         "<form method='get'><input type='hidden' name='view' value='deals'>",
         filter_fields(form, opts),
@@ -848,20 +1308,24 @@ def render_deals(opts, form, notice=None):
         f"<div class='info'>Barrido automatico: {esc(sched)} · {len(keywords)} categorias × {pages} pag "
         "por tienda (lo repetido en menos de 20 h sale del cache)</div>",
     ]
+    if not sp_configured(opts):
+        body.append("<div class='info'>ROI de Amazon: pon Client ID, Client Secret y Refresh Token en Configuration.</div>")
+    else:
+        body.append(
+            f"<div class='info'>ROI = (precio Amazon - fees FBA - costo) / costo · costo = precio tienda + "
+            f"{esc(opts.get('roi_tax_pct'))}% tax + {money(num(opts.get('roi_prep_cost')) or 0)} envio/prep</div>"
+        )
     if not sweep:
         body.append(
             "<div class='info'>Todavia no hay barridos. Toca un boton <b>Barrer</b> para hacer el primero.</div>"
         )
-        return page("deals", "".join(body), refresh=15 if running else None)
+        return page("deals", "".join(body), refresh=15 if running else None, refresh_url=rurl)
 
-    items, errs = [], []
+    errs = []
     for rid, rname in RETAILERS:
         r = sweep.get(rid)
         if not r:
             continue
-        for it in r.get("items", []):
-            it.setdefault("retailer", rid)
-        items += r.get("items", [])
         when = time.strftime("%d/%m %I:%M %p", time.localtime(r.get("t", 0)))
         flt = f" · filtro: {esc(r['filter'])}" if r.get("filter") else ""
         body.append(
@@ -871,16 +1335,14 @@ def render_deals(opts, form, notice=None):
         )
         errs += [f"{rname}: {e}" for e in (r.get("errors") or [])]
 
-    f = read_filters(form)
-    shown = sort_items([it for it in items if matches(it, f)])
     body.append(f"<div class='info'><b>{len(shown)}</b> de {len(items)} productos cumplen tus filtros</div>")
     body += [f"<div class='err'>{esc(e)}</div>" for e in errs[:5]]
     if len(errs) > 5:
         body.append(f"<div class='err'>… y {len(errs) - 5} errores mas (ver Log de la app)</div>")
-    body.append("<div class='grid'>" + "".join(card(it) for it in shown[:400]) + "</div>")
+    body.append("<div class='grid'>" + "".join(card(it, amz, opts) for it in shown[:400]) + "</div>")
     if len(shown) > 400:
         body.append("<div class='info'>Se muestran los primeros 400. Ajusta los filtros para ver menos.</div>")
-    return page("deals", "".join(body), refresh=15 if running else None)
+    return page("deals", "".join(body), refresh=15 if running else None, refresh_url=rurl)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -923,13 +1385,27 @@ class Handler(BaseHTTPRequestHandler):
                         notice = f"Barrido de {RNAME[rid]} iniciado. Tarda unos minutos; puedes cerrar esta pagina."
                     else:
                         notice = "Ya hay un barrido en curso. Espera a que termine."
-                return self._send(200, render_deals(opts, form, notice))
+                if form.get("roi") == "1":
+                    if not sp_configured(opts):
+                        notice = "Faltan las credenciales de Amazon en Configuration."
+                    else:
+                        shown = finalize(collect_sweep_items(load_sweep()["r"]), read_filters(form), load_amz(), opts)
+                        cands = roi_candidates(opts, shown, load_amz())
+                        if not cands:
+                            notice = "Todos los productos de este filtro ya tienen datos de Amazon de hoy."
+                        elif start_roi_thread(opts, cands):
+                            time.sleep(1)
+                            notice = (f"Consultando Amazon para {len(cands)} productos. Tarda unos minutos "
+                                      "(Amazon limita las consultas de precios).")
+                        else:
+                            notice = "Ya hay una consulta de Amazon en curso."
+                return self._send(200, render_deals(opts, form, notice, parsed.query))
             if not form.get("q"):
                 return self._send(200, render_search(opts, form))
             items, used, cached, errors = run_search(opts, form)
             f = read_filters(form)
             f["store"] = ""  # la tienda ya se aplico en la busqueda
-            shown = sort_items([it for it in items if matches(it, f)])
+            shown = finalize(items, f, load_amz(), opts)
             body = render_search(opts, form, results=(items, used, cached, errors, shown))
         except RuntimeError as e:
             body = render_search(opts, form, error=str(e))
@@ -942,11 +1418,12 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     opts = load_options()
     print(
-        f"[hd-clearance] v0.3 en puerto {PORT}; tiendas: {[s['key'] for s in store_list(opts)]}; "
+        f"[hd-clearance] v0.4 en puerto {PORT}; tiendas: {[s['key'] for s in store_list(opts)]}; "
         f"barrido auto: {sweep_retailers(opts)} a las {opts.get('sweep_hour')}h; TZ={os.environ.get('TZ', '?')}"
     )
     if not opts.get("serpapi_key"):
         print("[hd-clearance] AVISO: falta serpapi_key en Configuration")
+    print(f"[hd-clearance] Amazon SP-API: {'configurado' if sp_configured(opts) else 'sin credenciales'}")
     threading.Thread(target=scheduler_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
