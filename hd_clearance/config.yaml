@@ -1,7 +1,7 @@
 name: HD Clearance
-version: "0.3.0"
+version: "0.4.0"
 slug: hd_clearance
-description: Buscador de rebajas por tienda - Home Depot, Lowe's y Walmart (usa SerpApi)
+description: Buscador de rebajas por tienda - Home Depot, Lowe's y Walmart (SerpApi) con ROI de Amazon
 url: https://github.com/jvg3316/hd-clearance
 arch:
   - amd64
@@ -27,6 +27,13 @@ options:
   sweep_use_clearance_filter: true
   lowes_only_on_sale: true
   walmart_only_walmart_seller: true
+  sp_client_id: ""
+  sp_client_secret: ""
+  sp_refresh_token: ""
+  sp_seller_id: "A38M41BMLG88NP"
+  roi_tax_pct: 7
+  roi_prep_cost: 1.0
+  roi_max_items: 40
 schema:
   serpapi_key: password
   zip: str
@@ -42,3 +49,10 @@ schema:
   sweep_use_clearance_filter: bool
   lowes_only_on_sale: bool
   walmart_only_walmart_seller: bool
+  sp_client_id: "str?"
+  sp_client_secret: "password?"
+  sp_refresh_token: "password?"
+  sp_seller_id: "str?"
+  roi_tax_pct: float(0,20)
+  roi_prep_cost: float(0,50)
+  roi_max_items: int(1,100)
